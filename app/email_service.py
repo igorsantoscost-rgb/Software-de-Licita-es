@@ -229,11 +229,36 @@ def enviar_resumo_diario():
 
 # ─── GATILHO 2: Lembrete 1 dia antes do pregao ──────────────────────────────
 
+def _tabela_pregoes_amanha(lics, mostrar_cliente):
+    """Tabela com os pregoes de amanha; avisa itens sem valor minimo."""
+    from html import escape
+    td = 'style="padding:8px;border-bottom:1px solid #eef2ee;vertical-align:top;"'
+    linhas = []
+    for lic in lics:
+        sem_valor = len([i for i in lic.itens if i.valor_minimo is None])
+        aviso = (f'<span style="color:#b45309;font-weight:600;">{sem_valor} item(ns) sem valor mínimo</span>'
+                 if sem_valor else '<span style="color:#15803d;">Parâmetros ok</span>')
+        cliente = (f'<span style="color:#6b7280;font-size:12px;">{escape(lic.cliente.nome)}</span><br>'
+                   if mostrar_cliente and lic.cliente else "")
+        linhas.append(
+            f'<tr><td {td}>{cliente}'
+            f'<a href="{BASE_URL}/licitacoes/{lic.id}" style="color:#14532d;font-weight:600;text-decoration:none;">'
+            f'{escape(lic.orgao_licitante or "")}</a><br>'
+            f'<span style="color:#6b7280;font-size:12px;">Pregão {escape(lic.numero_pregao or "")}'
+            f'{" · " + escape(lic.portal) if lic.portal else ""}</span></td>'
+            f'<td {td}><strong style="color:#dc2626;">{lic.data_disputa.strftime("%H:%M")}</strong></td>'
+            f'<td {td}>{aviso}</td></tr>')
+    return ('<table style="width:100%;border-collapse:collapse;font-size:13px;margin:12px 0;">'
+            '<tr style="background:#f1f7f2;color:#14532d;text-align:left;">'
+            '<th style="padding:8px;">Licitação</th><th style="padding:8px;">Horário</th>'
+            '<th style="padding:8px;">Valores mínimos</th></tr>' + "".join(linhas) + '</table>')
+
+
 def enviar_lembretes_diarios():
-    """Busca licitacoes com disputa amanha e envia lembrete para os clientes.
+    """Um unico e-mail por pessoa com todos os pregoes de amanha.
+    O cliente recebe os dele; assessores recebem todos.
     Deve ser chamado uma vez por dia (ex: via cron as 8h)."""
     from app.models import Licitacao
-    from datetime import timedelta
 
     amanha = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
     fim_amanha = amanha.replace(hour=23, minute=59, second=59)
@@ -242,49 +267,46 @@ def enviar_lembretes_diarios():
         Licitacao.data_disputa >= amanha,
         Licitacao.data_disputa <= fim_amanha,
         Licitacao.status == "agendada",
-    ).all()
+    ).order_by(Licitacao.data_disputa).all()
+    if not lics:
+        return {"total": 0, "enviados": 0}
 
-    enviados = 0
+    # Quem recebe o que: cada e-mail -> conjunto de licitacoes
+    por_email = {}
     for lic in lics:
-        cliente = lic.cliente
-        destinatarios = _emails_do_cliente(cliente) + _emails_assessores()
-        destinatarios = list(dict.fromkeys(destinatarios))
-        if not destinatarios:
-            continue
+        for e in _emails_do_cliente(lic.cliente):
+            por_email.setdefault(e.strip().lower(), set()).add(lic.id)
+    for e in _emails_assessores():
+        por_email[e.strip().lower()] = {l.id for l in lics}
 
-        # Verifica se tem itens sem valor minimo preenchido
-        itens_sem_valor = [i for i in lic.itens if i.valor_minimo is None]
-        aviso_parametros = ""
-        if itens_sem_valor:
-            aviso_parametros = f"""
-            <div style="background: #fef3c7; border-left: 4px solid #f59e0b; padding: 12px 16px; margin: 16px 0; border-radius: 4px;">
-              <strong style="color: #92400e;">Atencao:</strong> {len(itens_sem_valor)} item(ns) ainda nao tem valor minimo preenchido.
-              Preencha os parametros antes da disputa para que seu assessor participe com os valores corretos.
-            </div>
-            """
+    # Junta quem recebe exatamente a mesma lista num envio so
+    grupos = {}
+    for e, ids in por_email.items():
+        grupos.setdefault(frozenset(ids), []).append(e)
 
-        assunto = f"Lembrete: pregao amanha — {lic.orgao_licitante}"
-
-        conteudo = f"""
-        <h2 style="color: #14532d; margin-top: 0;">Lembrete de Pregao</h2>
-        <p>A disputa a seguir acontecera <strong>amanha</strong>:</p>
-        <table style="width: 100%; border-collapse: collapse; margin: 16px 0;">
-          <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb; color: #6b7280;">Orgao Licitante</td>
-              <td style="padding: 8px; border-bottom: 1px solid #e5e7eb; font-weight: 600;">{lic.orgao_licitante}</td></tr>
-          <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb; color: #6b7280;">Pregao</td>
-              <td style="padding: 8px; border-bottom: 1px solid #e5e7eb; font-weight: 600;">{lic.numero_pregao}</td></tr>
-          <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb; color: #6b7280;">Horario da Disputa</td>
-              <td style="padding: 8px; border-bottom: 1px solid #e5e7eb; font-weight: 600; color: #dc2626;">{_formatar_data(lic.data_disputa)}</td></tr>
-          <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb; color: #6b7280;">Portal</td>
-              <td style="padding: 8px; border-bottom: 1px solid #e5e7eb; font-weight: 600;">{lic.portal or '—'}</td></tr>
-          <tr><td style="padding: 8px; border-bottom: 1px solid #e5e7eb; color: #6b7280;">Cliente</td>
-              <td style="padding: 8px; border-bottom: 1px solid #e5e7eb; font-weight: 600;">{cliente.nome}</td></tr>
-        </table>
-        {aviso_parametros}
-        <p><a href="{BASE_URL}/licitacoes/{lic.id}" style="background: #14532d; color: #fff; padding: 10px 20px;
-            border-radius: 6px; text-decoration: none; display: inline-block;">Ver Licitacao e Parametros</a></p>
-        """
-        if _enviar(destinatarios, assunto, _template_base(conteudo)):
+    data_txt = amanha.strftime("%d/%m")
+    enviados = 0
+    for ids, destinatarios in grupos.items():
+        selecionadas = [l for l in lics if l.id in ids]
+        clientes = {l.cliente_id for l in selecionadas}
+        n = len(selecionadas)
+        qtd = "1 pregão" if n == 1 else f"{n} pregões"
+        pendentes = sum(1 for l in selecionadas if any(i.valor_minimo is None for i in l.itens))
+        aviso = ""
+        if pendentes:
+            aviso = (
+                '<div style="background:#fef3c7;border-left:4px solid #f59e0b;padding:12px 16px;margin:16px 0;border-radius:4px;">'
+                f'<strong style="color:#92400e;">Atenção:</strong> {pendentes} licitação(ões) com item sem valor mínimo. '
+                'Preencha os parâmetros antes da disputa para que seu assessor participe com os valores corretos.</div>')
+        conteudo = (
+            f'<h2 style="color:#14532d;margin-top:0;">Pregões de amanhã ({data_txt})</h2>'
+            f'<p>{"Esta disputa acontecerá" if n == 1 else "Estas disputas acontecerão"} <strong>amanhã</strong>:</p>'
+            + _tabela_pregoes_amanha(selecionadas, mostrar_cliente=len(clientes) > 1)
+            + aviso +
+            f'<p><a href="{BASE_URL}/calendario" style="background:#14532d;color:#fff;padding:10px 20px;'
+            'border-radius:6px;text-decoration:none;display:inline-block;">Ver no calendário</a></p>')
+        assunto = f"Lembrete: {qtd} amanhã ({data_txt})"
+        if _enviar(sorted(destinatarios), assunto, _template_base(conteudo)):
             enviados += 1
 
     return {"total": len(lics), "enviados": enviados}
